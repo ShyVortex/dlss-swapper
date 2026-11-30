@@ -5,6 +5,7 @@ using System.Net.Http;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using DLSS_Swapper.Core.Models;
 
@@ -456,9 +457,21 @@ public class LibraryStorageService
         mainManifest.Merge(importedManifest);
     }
 
+    private const string ManifestUrl = "https://beeradmoore.github.io/dlss-swapper/manifest.json";
+    private static readonly TimeSpan ManifestDownloadTimeout = TimeSpan.FromSeconds(15);
+
     private static ManifestModel? _cachedManifest;
     private static readonly object _manifestLock = new();
+    private static readonly SemaphoreSlim _manifestLoadSemaphore = new(1, 1);
 
+    private static string CachedManifestPath => Path.Combine(StorageFolder, "json", "manifest.json");
+
+    /// <summary>
+    /// Loads the DLL manifest. When <paramref name="forceRefresh"/> is false, the in-memory copy is returned if
+    /// available, otherwise the locally cached copy, then the remote manifest, then the embedded static manifest.
+    /// When <paramref name="forceRefresh"/> is true, the remote manifest is downloaded first and the local cache is
+    /// only used as a fallback if the download fails.
+    /// </summary>
     public async Task<ManifestModel?> LoadManifestAsync(bool forceRefresh = false)
     {
         if (!forceRefresh)
@@ -472,79 +485,138 @@ public class LibraryStorageService
             }
         }
 
-        var jsonDir = Path.Combine(StorageFolder, "json");
-        Directory.CreateDirectory(jsonDir);
-        var cachedManifestPath = Path.Combine(jsonDir, "manifest.json");
-        ManifestModel? manifest = null;
-
-        // 1. If not forcing a refresh, load from local disk cache immediately
-        if (!forceRefresh && File.Exists(cachedManifestPath))
+        await _manifestLoadSemaphore.WaitAsync().ConfigureAwait(false);
+        try
         {
-            try
+            // Another caller may have populated the in-memory manifest while this one was waiting.
+            if (!forceRefresh)
             {
-                using var stream = File.OpenRead(cachedManifestPath);
-                manifest = await JsonSerializer.DeserializeAsync<ManifestModel>(stream).ConfigureAwait(false);
-            }
-            catch
-            {
-            }
-        }
-
-        // 2. Try to download latest manifest online if forcing refresh or no local copy exists
-        if (manifest == null)
-        {
-            try
-            {
-                using var response = await HttpClient.GetAsync("https://beeradmoore.github.io/dlss-swapper/manifest.json").ConfigureAwait(false);
-                if (response.IsSuccessStatusCode)
+                lock (_manifestLock)
                 {
-                    var contentBytes = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-                    await File.WriteAllBytesAsync(cachedManifestPath, contentBytes).ConfigureAwait(false);
-                    using var onlineStream = new MemoryStream(contentBytes);
-                    manifest = await JsonSerializer.DeserializeAsync<ManifestModel>(onlineStream).ConfigureAwait(false);
-                }
-            }
-            catch
-            {
-            }
-        }
-
-        // 3. Fallback to embedded static_manifest.json asset across assemblies
-        if (manifest == null)
-        {
-            try
-            {
-                var assemblies = new[] { Assembly.GetExecutingAssembly(), Assembly.GetEntryAssembly(), typeof(LibraryStorageService).Assembly };
-                foreach (var asm in assemblies.Where(a => a != null))
-                {
-                    var resourceName = asm!.GetManifestResourceNames().FirstOrDefault(n => n.EndsWith("static_manifest.json", StringComparison.OrdinalIgnoreCase));
-                    if (resourceName != null)
+                    if (_cachedManifest != null)
                     {
-                        using var resourceStream = asm.GetManifestResourceStream(resourceName);
-                        if (resourceStream != null)
-                        {
-                            manifest = await JsonSerializer.DeserializeAsync<ManifestModel>(resourceStream).ConfigureAwait(false);
-                            if (manifest != null) break;
-                        }
+                        return _cachedManifest;
                     }
                 }
             }
-            catch
+
+            ManifestModel? manifest;
+            if (forceRefresh)
             {
+                manifest = await DownloadManifestAsync().ConfigureAwait(false)
+                    ?? await LoadCachedManifestAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                manifest = await LoadCachedManifestAsync().ConfigureAwait(false)
+                    ?? await DownloadManifestAsync().ConfigureAwait(false);
+            }
+
+            manifest ??= await LoadStaticManifestAsync().ConfigureAwait(false);
+            manifest ??= new ManifestModel();
+
+            // Merge user-imported DLLs into the manifest without duplicating official records.
+            var importedManifest = await LoadImportedManifestAsync().ConfigureAwait(false);
+            await CleanAndMergeImportedManifestAsync(manifest, importedManifest).ConfigureAwait(false);
+
+            lock (_manifestLock)
+            {
+                _cachedManifest = manifest;
+            }
+
+            return manifest;
+        }
+        finally
+        {
+            _manifestLoadSemaphore.Release();
+        }
+    }
+
+    private static async Task<ManifestModel?> LoadCachedManifestAsync()
+    {
+        if (!File.Exists(CachedManifestPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var stream = File.OpenRead(CachedManifestPath);
+            return await JsonSerializer.DeserializeAsync<ManifestModel>(stream).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            DLSS_Swapper.Logger.Warning($"Failed to load cached manifest from {CachedManifestPath}: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static async Task<ManifestModel?> DownloadManifestAsync()
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(ManifestDownloadTimeout);
+            using var response = await HttpClient.GetAsync(ManifestUrl, cts.Token).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                DLSS_Swapper.Logger.Warning($"Failed to download manifest, server returned {(int)response.StatusCode}.");
+                return null;
+            }
+
+            var contentBytes = await response.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
+
+            // Validate the payload before replacing the local cache so a bad response cannot corrupt it.
+            var manifest = JsonSerializer.Deserialize<ManifestModel>(contentBytes);
+            if (manifest == null)
+            {
+                DLSS_Swapper.Logger.Warning("Downloaded manifest could not be deserialized.");
+                return null;
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(CachedManifestPath)!);
+            await File.WriteAllBytesAsync(CachedManifestPath, contentBytes).ConfigureAwait(false);
+            DLSS_Swapper.Logger.Info("Downloaded latest manifest.");
+            return manifest;
+        }
+        catch (Exception ex)
+        {
+            DLSS_Swapper.Logger.Warning($"Failed to download manifest: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static async Task<ManifestModel?> LoadStaticManifestAsync()
+    {
+        try
+        {
+            var assemblies = new[] { Assembly.GetExecutingAssembly(), Assembly.GetEntryAssembly(), typeof(LibraryStorageService).Assembly };
+            foreach (var asm in assemblies.Where(a => a != null).Distinct())
+            {
+                var resourceName = asm!.GetManifestResourceNames().FirstOrDefault(n => n.EndsWith("static_manifest.json", StringComparison.OrdinalIgnoreCase));
+                if (resourceName == null)
+                {
+                    continue;
+                }
+
+                using var resourceStream = asm.GetManifestResourceStream(resourceName);
+                if (resourceStream == null)
+                {
+                    continue;
+                }
+
+                var manifest = await JsonSerializer.DeserializeAsync<ManifestModel>(resourceStream).ConfigureAwait(false);
+                if (manifest != null)
+                {
+                    DLSS_Swapper.Logger.Info("Loaded embedded static manifest.");
+                    return manifest;
+                }
             }
         }
-
-        manifest ??= new ManifestModel();
-
-        // 4. Merge imported manifest cleanly without duplicates
-        var importedManifest = await LoadImportedManifestAsync().ConfigureAwait(false);
-        await CleanAndMergeImportedManifestAsync(manifest, importedManifest).ConfigureAwait(false);
-
-        lock (_manifestLock)
+        catch (Exception ex)
         {
-            _cachedManifest = manifest;
+            DLSS_Swapper.Logger.Warning($"Failed to load embedded static manifest: {ex.Message}");
         }
 
-        return manifest;
+        return null;
     }
 }

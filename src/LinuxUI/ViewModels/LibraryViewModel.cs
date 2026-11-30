@@ -58,7 +58,7 @@ public partial class LibraryViewModel : ObservableObject
     public LibraryViewModel()
     {
         InitializeCategories();
-        _ = LoadManifestAndRecordsAsync();
+        _ = LoadManifestAndUpdateInBackgroundAsync();
 
         LinuxSettingsService.Instance.OnSettingsChanged += () =>
         {
@@ -106,13 +106,34 @@ public partial class LibraryViewModel : ObservableObject
         UpdateVisibleRecords();
     }
 
-    public async Task LoadManifestAndRecordsAsync()
+    public async Task LoadManifestAndRecordsAsync(bool forceRefresh = false)
     {
         IsLoading = true;
         await Task.Delay(200);
-        _manifest = await _storageService.LoadManifestAsync();
+        _manifest = await _storageService.LoadManifestAsync(forceRefresh);
         UpdateVisibleRecords();
         IsLoading = false;
+    }
+
+    /// <summary>
+    /// Shows the locally available manifest immediately, then fetches the latest manifest in the background
+    /// so newly published DLLs appear without requiring a manual refresh.
+    /// </summary>
+    private async Task LoadManifestAndUpdateInBackgroundAsync()
+    {
+        await LoadManifestAndRecordsAsync();
+
+        var latestManifest = await _storageService.LoadManifestAsync(forceRefresh: true).ConfigureAwait(false);
+        if (latestManifest == null)
+        {
+            return;
+        }
+
+        await global::Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            _manifest = latestManifest;
+            UpdateVisibleRecords();
+        });
     }
 
     private void UpdateVisibleRecords()
@@ -433,6 +454,6 @@ public partial class LibraryViewModel : ObservableObject
     [RelayCommand]
     public async Task RefreshManifestAsync()
     {
-        await LoadManifestAndRecordsAsync();
+        await LoadManifestAndRecordsAsync(forceRefresh: true);
     }
 }
