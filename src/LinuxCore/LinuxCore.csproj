@@ -10,6 +10,8 @@
     <Version>1.2.8.0</Version>
     <AssemblyVersion>1.2.8.0</AssemblyVersion>
     <FileVersion>1.2.8.0</FileVersion>
+    <!-- Kept outside src/ so the Windows project's recursive license search only finds its own sixlabors.lic. -->
+    <SixLaborsLicenseFile>$(MSBuildThisFileDirectory)../../package/linux/sixlabors.lic</SixLaborsLicenseFile>
   </PropertyGroup>
 
   <ItemGroup>
