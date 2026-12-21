@@ -16,7 +16,7 @@
     <PackageIcon>Assets\icon_256.png</PackageIcon>
     <ApplicationIcon>Assets\icon.ico</ApplicationIcon>
     <GenerateAppInstallerFile>False</GenerateAppInstallerFile>
-    <Version>1.2.7.0</Version>
+    <Version>1.2.8.0</Version>
     <Nullable>enable</Nullable>
     <LangVersion>preview</LangVersion>
     <PublishSingleFile>false</PublishSingleFile>
@@ -25,6 +25,10 @@
     <CETCompat>false</CETCompat>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="BuildDate" Value="$([System.DateTime]::UtcNow.ToString('O'))" />
+  </ItemGroup>
 
   <PropertyGroup Condition="'$(Configuration)'=='Release' OR '$(Configuration)'=='Release_Portable'">
     <Optimize>True</Optimize>
@@ -423,6 +427,7 @@
     <PackageReference Include="sqlite-net-e" Version="1.11.285" />
     <PackageReference Include="System.Drawing.Common" Version="10.0.13" />
     <PackageReference Include="System.Management" Version="10.0.13" />
+    <PackageReference Include="Uplay-Protobufs" Version="175.0.13393" />
     <PackageReference Include="ValveKeyValue" Version="0.72.0.534" />
     <PackageReference Include="WinUI.TableView" Version="1.4.1" />
     <PackageReference Include="YamlDotNet" Version="18.1.0" />

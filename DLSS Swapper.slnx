@@ -1,0 +1,22 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="Debug" />
+    <BuildType Name="Debug_Portable" />
+    <BuildType Name="Release" />
+    <BuildType Name="Release_Portable" />
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="src/DLSS Swapper.csproj">
+    <Platform Project="x64" />
+  </Project>
+  <Project Path="src/LinuxCore/LinuxCore.csproj">
+    <BuildType Solution="Debug_Portable|*" Project="Debug" />
+    <BuildType Solution="Release_Portable|*" Project="Release" />
+    <Platform Project="Any CPU" />
+  </Project>
+  <Project Path="src/LinuxUI/LinuxUI.csproj">
+    <BuildType Solution="Debug_Portable|*" Project="Debug" />
+    <BuildType Solution="Release_Portable|*" Project="Release" />
+    <Platform Project="Any CPU" />
+  </Project>
+</Solution>
