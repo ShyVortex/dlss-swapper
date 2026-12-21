@@ -18,12 +18,21 @@
       <li>Light and dark theme UI with multilingual localization</li>
     </ul>
   </description>
+  <developer id="io.github.shyvortex">
+    <name>Brad Moore (beeradmoore), ShyVortex</name>
+  </developer>
   <launchable type="desktop-id">com.beeradmoore.dlss-swapper.desktop</launchable>
   <icon type="stock">com.beeradmoore.dlss-swapper</icon>
+  <categories>
+    <category>Game</category>
+    <category>Utility</category>
+  </categories>
   <url type="homepage">https://github.com/beeradmoore/dlss-swapper</url>
   <url type="bugtracker">https://github.com/beeradmoore/dlss-swapper/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.8" date="2026-12-21"/>
+    <release version="1.2.7" date="2026-10-18"/>
     <release version="1.2.6" date="2026-08-18"/>
     <release version="1.2.5" date="2026-08-08"/>
   </releases>
