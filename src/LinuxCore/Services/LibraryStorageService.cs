@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
@@ -463,6 +464,7 @@ public class LibraryStorageService
     private static ManifestModel? _cachedManifest;
     private static readonly object _manifestLock = new();
     private static readonly SemaphoreSlim _manifestLoadSemaphore = new(1, 1);
+    private static bool _staticManifestDeploymentChecked;
 
     private static string CachedManifestPath => Path.Combine(StorageFolder, "json", "manifest.json");
 
@@ -498,6 +500,12 @@ public class LibraryStorageService
                         return _cachedManifest;
                     }
                 }
+            }
+
+            if (!_staticManifestDeploymentChecked)
+            {
+                _staticManifestDeploymentChecked = true;
+                await DeployStaticManifestIfNewerAsync().ConfigureAwait(false);
             }
 
             ManifestModel? manifest;
@@ -542,7 +550,7 @@ public class LibraryStorageService
         try
         {
             using var stream = File.OpenRead(CachedManifestPath);
-            return await JsonSerializer.DeserializeAsync<ManifestModel>(stream).ConfigureAwait(false);
+            return await DeserializeSignedManifestAsync(stream, CachedManifestPath).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -565,11 +573,12 @@ public class LibraryStorageService
 
             var contentBytes = await response.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
 
-            // Validate the payload before replacing the local cache so a bad response cannot corrupt it.
-            var manifest = JsonSerializer.Deserialize<ManifestModel>(contentBytes);
+            // Validate the signature and payload before replacing the local cache, so a tampered or
+            // malformed response can never overwrite a good cached manifest.
+            using var contentStream = new MemoryStream(contentBytes, writable: false);
+            var manifest = await DeserializeSignedManifestAsync(contentStream, ManifestUrl).ConfigureAwait(false);
             if (manifest == null)
             {
-                DLSS_Swapper.Logger.Warning("Downloaded manifest could not be deserialized.");
                 return null;
             }
 
@@ -589,34 +598,121 @@ public class LibraryStorageService
     {
         try
         {
-            var assemblies = new[] { Assembly.GetExecutingAssembly(), Assembly.GetEntryAssembly(), typeof(LibraryStorageService).Assembly };
-            foreach (var asm in assemblies.Where(a => a != null).Distinct())
+            using var resourceStream = OpenStaticManifestStream();
+            if (resourceStream == null)
             {
-                var resourceName = asm!.GetManifestResourceNames().FirstOrDefault(n => n.EndsWith("static_manifest.json", StringComparison.OrdinalIgnoreCase));
-                if (resourceName == null)
-                {
-                    continue;
-                }
-
-                using var resourceStream = asm.GetManifestResourceStream(resourceName);
-                if (resourceStream == null)
-                {
-                    continue;
-                }
-
-                var manifest = await JsonSerializer.DeserializeAsync<ManifestModel>(resourceStream).ConfigureAwait(false);
-                if (manifest != null)
-                {
-                    DLSS_Swapper.Logger.Info("Loaded embedded static manifest.");
-                    return manifest;
-                }
+                DLSS_Swapper.Logger.Warning("Embedded static manifest was not found.");
+                return null;
             }
+
+            var manifest = await DeserializeSignedManifestAsync(resourceStream, "static_manifest.json").ConfigureAwait(false);
+            if (manifest != null)
+            {
+                DLSS_Swapper.Logger.Info("Loaded embedded static manifest.");
+            }
+
+            return manifest;
         }
         catch (Exception ex)
         {
             DLSS_Swapper.Logger.Warning($"Failed to load embedded static manifest: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static Stream? OpenStaticManifestStream()
+    {
+        var assembly = typeof(LibraryStorageService).Assembly;
+        var resourceName = assembly.GetManifestResourceNames()
+            .FirstOrDefault(n => n.EndsWith("static_manifest.json", StringComparison.OrdinalIgnoreCase));
+        return resourceName == null ? null : assembly.GetManifestResourceStream(resourceName);
+    }
+
+    /// <summary>
+    /// Verifies the manifest's ECDSA signature before deserializing it. Returns null when the signature is
+    /// missing or invalid, so the caller falls back to the next manifest source.
+    /// </summary>
+    private static async Task<ManifestModel?> DeserializeSignedManifestAsync(Stream stream, string source)
+    {
+        var isValid = await new DLSS_Swapper.Helpers.ManifestSigner().ValidateManifestSignatureAsync(stream).ConfigureAwait(false);
+        if (!isValid)
+        {
+            DLSS_Swapper.Logger.Warning($"Manifest signature invalid. Manifest at {source} may be tampered with.");
+            return null;
         }
 
-        return null;
+        stream.Position = 0;
+        var manifest = await JsonSerializer.DeserializeAsync<ManifestModel>(stream).ConfigureAwait(false);
+        if (manifest == null)
+        {
+            DLSS_Swapper.Logger.Warning($"Manifest at {source} could not be deserialized.");
+        }
+
+        return manifest;
+    }
+
+    /// <summary>
+    /// Replaces the cached manifest with the embedded static manifest when this build is newer than the cached
+    /// file and their contents differ. Release builds always embed the latest manifest, so updating the app also
+    /// updates the manifest, even without network access.
+    /// </summary>
+    private static async Task DeployStaticManifestIfNewerAsync()
+    {
+        try
+        {
+            if (!File.Exists(CachedManifestPath))
+            {
+                return;
+            }
+
+            var buildDateString = typeof(LibraryStorageService).Assembly
+                .GetCustomAttributes<AssemblyMetadataAttribute>()
+                .FirstOrDefault(a => a.Key == "BuildDate")?.Value;
+            if (!DateTimeOffset.TryParse(buildDateString, CultureInfo.InvariantCulture, DateTimeStyles.None, out var buildDate))
+            {
+                return;
+            }
+
+            var buildDateUtc = buildDate.UtcDateTime;
+#if DEBUG
+            // Debug builds are rebuilt constantly, so avoid redeploying the static manifest on every run.
+            buildDateUtc = buildDateUtc.AddDays(-50);
+#endif
+
+            if (buildDateUtc <= File.GetLastWriteTimeUtc(CachedManifestPath))
+            {
+                return;
+            }
+
+            using var staticStream = OpenStaticManifestStream();
+            if (staticStream == null)
+            {
+                return;
+            }
+
+            var staticHash = Convert.ToHexString(await SHA256.HashDataAsync(staticStream).ConfigureAwait(false));
+            string cachedHash;
+            using (var cachedStream = File.OpenRead(CachedManifestPath))
+            {
+                cachedHash = Convert.ToHexString(await SHA256.HashDataAsync(cachedStream).ConfigureAwait(false));
+            }
+
+            if (staticHash == cachedHash)
+            {
+                return;
+            }
+
+            staticStream.Position = 0;
+            using (var fileStream = File.Create(CachedManifestPath))
+            {
+                await staticStream.CopyToAsync(fileStream).ConfigureAwait(false);
+            }
+
+            DLSS_Swapper.Logger.Info("Replaced cached manifest with the newer embedded static manifest.");
+        }
+        catch (Exception ex)
+        {
+            DLSS_Swapper.Logger.Error($"Failed to deploy embedded static manifest: {ex.Message}");
+        }
     }
 }

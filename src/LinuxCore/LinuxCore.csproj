@@ -13,6 +13,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Used to decide whether the embedded static manifest should replace an older cached manifest. -->
+    <AssemblyMetadata Include="BuildDate" Value="$([System.DateTime]::UtcNow.ToString('O'))" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="AsyncAwaitBestPractices" Version="10.0.0" />
     <PackageReference Include="AsyncAwaitBestPractices.MVVM" Version="10.0.0" />
     <PackageReference Include="ByteSize" Version="2.1.2" />
@@ -37,6 +42,7 @@
     <Compile Include="../Data/NVIDIA/ListBucketResult.cs" Link="Data/NVIDIA/ListBucketResult.cs" />
     <Compile Include="../Data/NVIDIA/ListBucketResultContents.cs" Link="Data/NVIDIA/ListBucketResultContents.cs" />
     <Compile Include="../Helpers/ResourceHelper.cs" Link="Helpers/ResourceHelper.cs" />
+    <Compile Include="../Helpers/ManifestSigner.cs" Link="Helpers/ManifestSigner.cs" />
     <Compile Include="../Logger.cs" Link="Logger.cs" />
     <Compile Include="../Storage.cs" Link="Storage.cs" />
     <EmbeddedResource Include="../Assets/static_manifest.json" Link="Assets/static_manifest.json" />
